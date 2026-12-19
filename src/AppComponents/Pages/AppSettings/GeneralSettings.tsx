@@ -16,7 +16,7 @@ import {
 } from "@/components/ui/sheet";
 import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
-import { API_BASE_URL } from "@/AppComponents/Utilities/Constant";
+import { settingsApi } from "@/AppComponents/Utilities/apis/api";
 
 const MONTHS = [
   "January", "February", "March", "April",
@@ -28,34 +28,59 @@ const GeneralSettings = ({ openSheet, setOpenSheet }: any) => {
   const [dateFormat, setDateFormat] = useState("DD/MM/YYYY");
   const [theme, setTheme] = useState("Light");
   const [sessionStartMonth, setSessionStartMonth] = useState("4"); // April default (1-indexed)
+  const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
 
-// On component mount, load saved settings
-useEffect(() => {
-  const fetchSettings = async () => {
-    const res = await fetch(`${API_BASE_URL}/api/settings`);
-    const data = await res.json();
-    if (data.success) {
-      setDateFormat(data.data.date_format ?? "DD/MM/YYYY");
-      setTheme(data.data.theme ?? "Light");
-      setSessionStartMonth(data.data.session_start_month ?? "4");
+  useEffect(() => {
+    let cancelled = false;
+    const fetchSettings = async () => {
+      setLoading(true);
+      setError("");
+      try {
+        const response = await settingsApi.getAll();
+        if (!response.success) {
+          throw new Error("The settings request was not successful.");
+        }
+        if (cancelled) return;
+        setDateFormat(response.data.date_format ?? "DD/MM/YYYY");
+        setTheme(response.data.theme ?? "Light");
+        setSessionStartMonth(response.data.session_start_month ?? "4");
+      } catch (err) {
+        console.error("Failed to load general settings:", err);
+        if (!cancelled) {
+          setError("Unable to load settings. Please check your access and try again.");
+        }
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    };
+    void fetchSettings();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const saveGeneralSettings = async () => {
+    setSaving(true);
+    setError("");
+    try {
+      const response = await settingsApi.update({
+        date_format: dateFormat,
+        theme,
+        session_start_month: sessionStartMonth,
+      });
+      if (!response.success) {
+        throw new Error(response.message || "The settings update failed.");
+      }
+      setOpenSheet(null);
+    } catch (err) {
+      console.error("Failed to save general settings:", err);
+      setError("Unable to save settings. Please check your access and try again.");
+    } finally {
+      setSaving(false);
     }
   };
-  fetchSettings();
-}, []);
-
-// On Save — bulk update
-const saveGeneralSettings = async () => {
-  await fetch(`${API_BASE_URL}/api/settings`, {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      date_format: dateFormat,
-      theme,
-      session_start_month: sessionStartMonth,
-    }),
-  });
-  setOpenSheet(null);
-};
 
   return (
     <div>
@@ -71,6 +96,16 @@ const saveGeneralSettings = async () => {
             </SheetDescription>
           </SheetHeader>
           <div className="flex-1 overflow-y-auto space-y-4 p-4">
+            {loading && (
+              <p role="status" className="text-sm text-muted-foreground">
+                Loading settings…
+              </p>
+            )}
+            {error && (
+              <p role="alert" className="text-sm text-destructive">
+                {error}
+              </p>
+            )}
              {/* Session Start Month */}
             <div className="space-y-2">
               <Label htmlFor="session-start-month">Session Start Month</Label>
@@ -115,7 +150,9 @@ const saveGeneralSettings = async () => {
             </div>           
           </div>
           <SheetFooter>
-            <Button onClick={saveGeneralSettings}>Save</Button>
+            <Button onClick={saveGeneralSettings} disabled={loading || saving}>
+              {saving ? "Saving…" : "Save"}
+            </Button>
           </SheetFooter>
         </SheetContent>
       </Sheet>

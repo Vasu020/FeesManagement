@@ -19,13 +19,19 @@ import type {
   ClassItem,
   FeeRule,
   LateFeePaymentSummary,
+  MonthlyFeeStatus,
 } from "../types";
 import { calculateLateFeeCharge } from "../utils/helpers";
-import { feeRulesApi } from "@/AppComponents/Utilities/apis/api";
+import {
+  feeRulesApi,
+  studentMonthlyFeesApi,
+  type FeeCalendar,
+} from "@/AppComponents/Utilities/apis/api";
 import { Printer } from "lucide-react";
 import { printFeesReceipt } from "@/AppComponents/Hooks/printFeesReceipt";
 import { calcEffective } from "../utils/helpers";
 import { getAcademicSession } from "@/AppComponents/Utilities/ReusableFn";
+import { MonthlyFeeTracker } from "./MonthlyFeeTracker";
 
 // ─── Shared within this file ──────────────────────────────────────────────────
 const Field = ({
@@ -175,7 +181,11 @@ export interface StudentDialogProps {
   editingStudent: Student | null;
   classes: ClassItem[];
   students: Student[];
-  onSubmit: (data: Student, editingId?: number) => Promise<void>;
+  onSubmit: (
+    data: Student,
+    editingId: number | undefined,
+    monthlyFees: MonthlyFeeStatus[],
+  ) => Promise<boolean>;
   onRecordLateFeePayment: (
     studentId: number,
     amount: number,
@@ -208,6 +218,13 @@ export const StudentDialog = ({
   const [lateFeePaymentLoading, setLateFeePaymentLoading] = useState(false);
   const [lateFeePaymentError, setLateFeePaymentError] = useState("");
   const [feeRule, setFeeRule] = useState<FeeRule | null>(null);
+  const [feeCalendar, setFeeCalendar] = useState<FeeCalendar | null>(null);
+  const [monthlyFees, setMonthlyFees] = useState<MonthlyFeeStatus[]>([]);
+  const [monthlyFeesLoading, setMonthlyFeesLoading] = useState(false);
+  const [monthlyFeePaidBaseline, setMonthlyFeePaidBaseline] = useState(0);
+  const [legacyLateFeeBaseline, setLegacyLateFeeBaseline] = useState(0);
+  const [legacyLateFeePaidBaseline, setLegacyLateFeePaidBaseline] = useState(0);
+  const legacyFeeEntryControlsVisible = false;
 
   useEffect(() => {
     const fetchFeeRule = async () => {
@@ -225,6 +242,123 @@ export const StudentDialog = ({
     };
     fetchFeeRule();
   }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    setMonthlyFeesLoading(true);
+    studentMonthlyFeesApi
+      .getCalendar(editingStudent?.current_session || undefined)
+      .then((response) => {
+        if (!response.success || cancelled) return;
+        setFeeCalendar(response.data);
+        if (!editingStudent?.student_id) {
+          setMonthlyFeePaidBaseline(0);
+          setLegacyLateFeeBaseline(0);
+          setLegacyLateFeePaidBaseline(0);
+          setForm((current) => ({
+            ...current,
+            current_session: response.data.current_session,
+          }));
+          setMonthlyFees(
+            response.data.months.map((month) => ({
+              ...month,
+              fee_amount: 0,
+              is_paid: false,
+              paid_at: null,
+              late_fee_charges: 0,
+              late_fee_paid: false,
+              late_fee_paid_at: null,
+            })),
+          );
+          setMonthlyFeesLoading(false);
+        }
+      })
+      .catch((err) => {
+        console.error("Failed to load academic fee calendar:", err);
+        if (!cancelled) {
+          setError("Unable to load the academic fee calendar.");
+          setMonthlyFeesLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    open,
+    editingStudent?.student_id,
+    editingStudent?.current_session,
+    setError,
+  ]);
+
+  useEffect(() => {
+    if (!open || !editingStudent?.student_id || !form.current_session) return;
+    let cancelled = false;
+    setMonthlyFeesLoading(true);
+    studentMonthlyFeesApi
+      .getForStudent(editingStudent.student_id, form.current_session)
+      .then((response) => {
+        if (!response.success || cancelled) return;
+        setFeeCalendar(response.data);
+        setMonthlyFees(response.data.months);
+        const trackedPaid = response.data.months.reduce(
+          (sum, month) => sum + (month.is_paid ? month.fee_amount : 0),
+          0,
+        );
+        const trackedLateFee = response.data.months.reduce(
+          (sum, month) => sum + month.late_fee_charges,
+          0,
+        );
+        const trackedLateFeePaid = response.data.months.reduce(
+          (sum, month) =>
+            sum + (month.late_fee_paid ? month.late_fee_charges : 0),
+          0,
+        );
+        setMonthlyFeePaidBaseline(
+          Math.max(Number(editingStudent.fees_paid ?? 0) - trackedPaid, 0),
+        );
+        setLegacyLateFeeBaseline(
+          Math.max(
+            Number(editingStudent.late_fees_charges ?? 0) - trackedLateFee,
+            0,
+          ),
+        );
+        setLegacyLateFeePaidBaseline(
+          Math.max(
+            Number(editingStudent.late_fees_paid ?? 0) - trackedLateFeePaid,
+            0,
+          ),
+        );
+      })
+      .catch((err) => {
+        console.error("Failed to load monthly student fees:", err);
+        if (!cancelled) setError("Unable to load monthly fee statuses.");
+      })
+      .finally(() => {
+        if (!cancelled) setMonthlyFeesLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    open,
+    editingStudent?.student_id,
+    editingStudent?.fees_paid,
+    editingStudent?.late_fees_charges,
+    editingStudent?.late_fees_paid,
+    form.current_session,
+    setError,
+  ]);
+
+  useEffect(() => {
+    if (editingStudent?.student_id || !feeCalendar || !form.standard) return;
+    const tuition = Number(
+      classes.find((item) => item.classname === form.standard)?.tutions ?? 0,
+    );
+    setMonthlyFees((current) =>
+      current.map((month) => ({ ...month, fee_amount: tuition })),
+    );
+  }, [editingStudent?.student_id, feeCalendar, form.standard, classes]);
 
   useEffect(() => {
     const todayStr = moment().format("YYYY-MM-DD");
@@ -271,18 +405,6 @@ export const StudentDialog = ({
     setLateFeePaymentError("");
   }, [editingStudent, open, feeRule, setError]);
 
-  function calculateLateFee(
-    dueDate: string | null, // student's fee due date from DB
-    feeRule: {
-      due_day_of_month: number; // 10
-      grace_days: number; // 5
-      late_fee_amount: string; // "299.00"
-      is_active: boolean;
-    } | null,
-  ): number {
-    return calculateLateFeeCharge(dueDate, feeRule);
-  }
-
   const set = (name: string, value: any) => {
     setForm((p) => ({ ...p, [name]: value }));
     setError("");
@@ -315,6 +437,44 @@ export const StudentDialog = ({
         0,
       ),
     }));
+    if (!editingStudent && feeCalendar) {
+      const monthlyAmount = Number(cls.tutions) || 0;
+      setMonthlyFees(
+        feeCalendar.months.map((month) => ({
+          ...month,
+          fee_amount: monthlyAmount,
+          is_paid: false,
+          paid_at: null,
+          late_fee_charges: 0,
+          late_fee_paid: false,
+          late_fee_paid_at: null,
+        })),
+      );
+      setMonthlyFeePaidBaseline(0);
+    }
+  };
+
+  const handleMonthlyStatusChange = (
+    monthName: string,
+    field: "is_paid" | "late_fee_paid",
+    value: boolean,
+  ) => {
+    setMonthlyFees((current) => {
+      const updated = current.map((month) =>
+        month.due_month === monthName ? { ...month, [field]: value } : month,
+      );
+      if (field === "is_paid") {
+        const monthlyPaid = updated.reduce(
+          (sum, month) => sum + (month.is_paid ? month.fee_amount : 0),
+          0,
+        );
+        setForm((currentForm) => ({
+          ...currentForm,
+          fees_paid: monthlyFeePaidBaseline + monthlyPaid,
+        }));
+      }
+      return updated;
+    });
   };
 
   const submit = async () => {
@@ -325,10 +485,36 @@ export const StudentDialog = ({
       setError("Enter a valid active date for an active student.");
       return;
     }
+    if (!feeCalendar || monthlyFees.length !== 12 || monthlyFeesLoading) {
+      setError("Wait for all monthly fee statuses to finish loading.");
+      return;
+    }
 
     setLoading(true);
     try {
-      await onSubmit(form, editingStudent?.student_id);
+      const monthlyPaid = monthlyFees.reduce(
+        (sum, month) => sum + (month.is_paid ? month.fee_amount : 0),
+        0,
+      );
+      const monthlyLateFees =
+        legacyLateFeeBaseline +
+        monthlyFees.reduce((sum, month) => sum + month.late_fee_charges, 0);
+      const updatedForm: Student = {
+        ...form,
+        fees_paid: monthlyFeePaidBaseline + monthlyPaid,
+        late_fees_charges: monthlyLateFees,
+        late_fees_paid: monthlyFees.reduce(
+          (sum, month) =>
+            sum + (month.late_fee_paid ? month.late_fee_charges : 0),
+            legacyLateFeePaidBaseline,
+        ),
+      };
+      const saved = await onSubmit(
+        updatedForm,
+        editingStudent?.student_id,
+        monthlyFees,
+      );
+      if (saved) setForm(updatedForm);
     } finally {
       setLoading(false);
     }
@@ -673,14 +859,26 @@ export const StudentDialog = ({
           {/* Fees */}
           {(() => {
               const total = parseFloat(`${form?.total_fees}`) || 0;
-              const paid = parseFloat(`${form?.fees_paid}`) || 0;
+              const monthlyPaid = monthlyFees.reduce(
+                (sum, month) => sum + (month.is_paid ? month.fee_amount : 0),
+                0,
+              );
+              const paid = monthlyFeePaidBaseline + monthlyPaid;
               const concession = parseFloat(`${form?.concession}`) || 0;
               const scholarship = parseFloat(`${form?.scholarship}`) || 0;
-              const lateFee = Math.max(
-                Number(form?.late_fees_charges ?? 0),
-                calculateLateFee(form?.due_date, feeRule),
-              );
-              const lateFeesPaid = Number(form?.late_fees_paid ?? 0);
+              const lateFee =
+                legacyLateFeeBaseline +
+                monthlyFees.reduce(
+                  (sum, month) => sum + month.late_fee_charges,
+                  0,
+                );
+              const lateFeesPaid =
+                legacyLateFeePaidBaseline +
+                monthlyFees.reduce(
+                  (sum, month) =>
+                    sum + (month.late_fee_paid ? month.late_fee_charges : 0),
+                  0,
+                );
               const lateFeeBalance = Math.max(lateFee - lateFeesPaid, 0);
               const effective_total = calcEffective({
                 ...form,
@@ -870,8 +1068,15 @@ export const StudentDialog = ({
                     </div>
                   </div>
 
+                  <MonthlyFeeTracker
+                    months={form.standard ? monthlyFees : []}
+                    onChange={handleMonthlyStatusChange}
+                    loading={monthlyFeesLoading}
+                    session={feeCalendar?.academic_session ?? form.current_session}
+                  />
+
                   {/* Late fees accrue separately and have their own payment ledger. */}
-                  {lateFee > 0 && (
+                  {legacyFeeEntryControlsVisible && lateFee > 0 && (
                     <div
                       style={{
                         padding: "12px 14px",
@@ -991,7 +1196,7 @@ export const StudentDialog = ({
                   <div style={{ height: "0.5px", background: T.border }} />
 
                   {/* Record a Payment */}
-                  <div
+                  {legacyFeeEntryControlsVisible && <div
                     style={{
                       border: `0.5px solid ${T.border}`,
                       borderRadius: 10,
@@ -1120,7 +1325,7 @@ export const StudentDialog = ({
                         Apply ₹{payAmt.toLocaleString("en-IN")}
                       </button>
                     )}
-                  </div>
+                  </div>}
 
                   {/* Dates */}
                   <div

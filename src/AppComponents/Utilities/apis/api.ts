@@ -1,5 +1,6 @@
 import type {
   LateFeePaymentSummary,
+  MonthlyFeeStatus,
   Student,
 } from "@/AppComponents/Pages/StudentDirectory/types";
 import axios from "axios";
@@ -69,6 +70,13 @@ export interface FeeRuleResponse<T = FeeRule> {
   success: boolean;
   data: T;
   message?: string;
+}
+
+export interface FeeCalendar {
+  session_start_month: number;
+  current_session: string;
+  academic_session: string;
+  months: MonthlyFeeStatus[];
 }
 
 export interface ApiListResponse<T> {
@@ -216,6 +224,28 @@ export const studentsApi = {
       payment,
     ),
   remove: (id: number) => del<ApiItemResponse<null>>(`/students/${id}`),
+};
+
+export const studentMonthlyFeesApi = {
+  getCalendar: (session?: string) =>
+    get<{ success: boolean; data: FeeCalendar; message?: string }>(
+      "/fee-calendar",
+      session ? { session } : {},
+    ),
+  getForStudent: (id: number, session: string) =>
+    get<{ success: boolean; data: FeeCalendar; message?: string }>(
+      `/students/${id}/monthly-fees`,
+      { session },
+    ),
+  saveForStudent: (
+    id: number,
+    session: string,
+    months: Pick<MonthlyFeeStatus, "due_month" | "is_paid" | "late_fee_paid">[],
+  ) =>
+    put<{ success: boolean; data: FeeCalendar; message?: string }>(
+      `/students/${id}/monthly-fees`,
+      { academic_session: session, months },
+    ),
 };
 
 export const classesApi = {

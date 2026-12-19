@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
 import { Button } from "@/components/ui/button";
 import {
   Select,
@@ -24,6 +24,7 @@ import type {
   DiscountMode,
   LateFeePaymentSummary,
   LeaveRejoinMode,
+  MonthlyFeeStatus,
   Student,
 } from "./types";
 import { font, T } from "./utils/theme";
@@ -37,6 +38,7 @@ import {
   classesApi,
   feeRulesApi,
   settingsApi,
+  studentMonthlyFeesApi,
   studentsApi,
 } from "@/AppComponents/Utilities/apis/api";
 import {
@@ -76,6 +78,7 @@ const Home = () => {
     student: Student;
     mode: DiscountMode;
   } | null>(null);
+  const pendingMonthlyStudentId = useRef<number | null>(null);
 
   // const { loading, success, sendReminder } = useReminderNotify();
 
@@ -151,29 +154,35 @@ const Home = () => {
 
   // ── Handlers ──
   const openAdd = () => {
+    pendingMonthlyStudentId.current = null;
     setEditingStudent(null);
     setStudentDlg(true);
   };
   const openEdit = (s: Student) => {
+    pendingMonthlyStudentId.current = null;
     setEditingStudent({
       ...formatStudentDates(s),
     } as any);
     setStudentDlg(true);
   };
 
-  const handleStudentSubmit = async (data: Student, editingId?: number) => {
+  const handleStudentSubmit = async (
+    data: Student,
+    editingId: number | undefined,
+    monthlyFees: MonthlyFeeStatus[],
+  ): Promise<boolean> => {
     if (
       data.status === "active" &&
       !moment(data.active_date, "YYYY-MM-DD", true).isValid()
     ) {
       setError("Enter a valid active date for an active student.");
-      return;
+      return false;
     }
 
     // Validate standard is selected
     if (!data.standard || data.standard === "") {
       setError("Please select a class/standard before saving.");
-      return;
+      return false;
     }
 
     const lateFee = Number(data.late_fees_charges) || 0;
@@ -204,24 +213,64 @@ const Home = () => {
     };
 
     try {
-      const res = editingId
-        ? await studentsApi.update(editingId, payload)
+      const targetStudentId = editingId ?? pendingMonthlyStudentId.current;
+      const res = targetStudentId
+        ? await studentsApi.update(targetStudentId, payload)
         : await studentsApi.create(payload);
 
       if (res.status === "success") {
-        const savedStudent = withCalculatedLateFee(res.data, lateFeeRule);
+        if (!targetStudentId) {
+          pendingMonthlyStudentId.current = res.data.student_id;
+          setStudents((current) => [...current, res.data]);
+        }
+        const monthlyResponse = await studentMonthlyFeesApi.saveForStudent(
+          res.data.student_id,
+          data.current_session,
+          monthlyFees.map(({ due_month, is_paid, late_fee_paid }) => ({
+            due_month,
+            is_paid,
+            late_fee_paid,
+          })),
+        );
+        if (!monthlyResponse.success) {
+          throw new Error(
+            monthlyResponse.message || "Failed to save monthly fee statuses.",
+          );
+        }
+        const savedStudent = withCalculatedLateFee(
+          {
+            ...res.data,
+            due_month: {
+              ...res.data.due_month,
+              [monthlyResponse.data.academic_session]:
+                Object.fromEntries(
+                  monthlyResponse.data.months.map((month) => [
+                    month.due_month,
+                    month,
+                  ]),
+                ),
+            },
+          },
+          lateFeeRule,
+        );
         setStudents((p) =>
-          editingId
-            ? p.map((s) => (s.student_id === editingId ? savedStudent : s))
+          targetStudentId
+            ? p.map((s) =>
+                s.student_id === targetStudentId ? savedStudent : s,
+              )
             : [...p, savedStudent],
         );
+        pendingMonthlyStudentId.current = null;
         setStudentDlg(false);
+        setError("");
+        return true;
       } else {
         setError(res.message);
       }
     } catch (err: any) {
       setError(err.response?.data?.message || "Failed. Please try again.");
     }
+    return false;
   };
 
   const handlePromote = async (
@@ -580,7 +629,10 @@ const Home = () => {
       {/* ── Dialogs ── */}
       <StudentDialog
         open={studentDlg}
-        onClose={() => setStudentDlg(false)}
+        onClose={() => {
+          setStudentDlg(false);
+          pendingMonthlyStudentId.current = null;
+        }}
         editingStudent={editingStudent}
         classes={classes}
         students={students}
